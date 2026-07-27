@@ -276,6 +276,62 @@ def cmd_dump(a):
     print(f"✓ dump 完成: {len(convs)} 会话 / {with_msgs} 有正文 / {total_msgs} 条消息 / "
           f"{len(index['errors'])} 错误 / {time.time()-t0:.0f}s → {out_dir}")
 
+def _find_obj_arrays(obj, path="返回"):
+    """递归找返回里所有『对象数组』（可能装消息的地方），报告路径/长度/元素字段名。"""
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out += _find_obj_arrays(v, f"{path}.{k}")
+    elif isinstance(obj, list):
+        if obj and isinstance(obj[0], dict):
+            out.append((path, len(obj), sorted(obj[0].keys())[:10]))
+        for i, v in enumerate(obj[:1]):
+            out += _find_obj_arrays(v, f"{path}[{i}]")
+    return out
+
+def cmd_probe(a):
+    """自诊断：为什么『抓到会话列表、抓不到聊天记录』。把真实返回结构打出来。"""
+    print("===== 阿里聊天记录抓取 · 自诊断 probe =====")
+    convs = pull_conversations(20, 1)
+    print(f"[1] 会话列表：{len(convs)} 个会话  (query_recent_conversation)")
+    if not convs:
+        print("    ✗ 列表为空 → 当前登录店没有任何会话，或没登录目标店。到此为止。")
+        return
+    for c in convs[:3]:
+        lm = c.get("latestMessage") or {}
+        print(f"    样本 conv={c.get('conversationId')}  contactAliId={c.get('contactAliId')}"
+              f"  name={c.get('contactName')}  列表里最后一条有正文={bool(lm.get('content'))}")
+    try:
+        self_id = detect_self(convs)
+        print(f"[2] 从会话ID推断本店 selfAliId = {self_id}")
+    except SystemExit:
+        print("    ✗ detect_self 失败：conversationId 不是预期的 a-b#xxx 两段格式。")
+        print("      → 把上面几行『样本 conv=…』发回来，这就是根因（ID 格式变了）。")
+        return
+    cid = convs[0].get("conversationId")
+    now = int(time.time() * 1000)
+    base = {"conversationId": cid, "domain": "icbu",
+            "startTime": now - 3650 * MS_DAY, "endTime": now + 60000}
+    variants = [("带 selfAliId=推断值", {**base, "selfAliId": str(self_id)}),
+                ("不带 selfAliId", dict(base))]
+    for label, args in variants:
+        print(f"\n[3] query_conversation_msg_timeRange · {label}")
+        try:
+            raw = call("query_conversation_msg_timeRange", args)
+        except (SystemExit, Exception) as e:
+            print(f"    ✗ 接口报错/中断: {str(e)[:300]}")
+            continue
+        arrs = _find_obj_arrays(raw)
+        hit = [(p, n, k) for p, n, k in arrs if n > 0]
+        if hit:
+            for p, n, k in hit:
+                print(f"    → 找到对象数组: {p}  长度={n}  元素字段={k}")
+            print("      （若长度>0 但字段名不是 messages/含 content，就是字段名对不上——把这行发我，一改就通）")
+        else:
+            print("    → 返回里没有任何非空对象数组（大概率 selfAliId 不对，或该店此会话确实无历史）")
+        print(f"    原始返回(前900字): {json.dumps(raw, ensure_ascii=False)[:900]}")
+    print("\n===== 把以上完整输出复制发回来即可定位 =====")
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -283,6 +339,7 @@ def main():
     s = sub.add_parser("stale"); s.add_argument("--days", type=float, default=30); s.add_argument("--count", type=int, default=50); s.add_argument("--pages", type=int, default=5); s.set_defaults(f=cmd_stale)
     s = sub.add_parser("read");  s.add_argument("conversationId"); s.add_argument("--count", type=int, default=20); s.add_argument("--self", type=int); s.set_defaults(f=cmd_read)
     s = sub.add_parser("dump");  s.add_argument("--out"); s.add_argument("--max-conv", type=int); s.set_defaults(f=cmd_dump)
+    s = sub.add_parser("probe"); s.set_defaults(f=cmd_probe)
     s = sub.add_parser("send");  s.add_argument("--to", type=int, required=True); s.add_argument("--content", required=True); s.add_argument("--conv"); s.add_argument("--self", type=int); s.add_argument("--yes", action="store_true"); s.set_defaults(f=cmd_send)
     a = p.parse_args(); a.f(a)
 
