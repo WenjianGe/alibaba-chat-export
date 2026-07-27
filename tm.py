@@ -42,13 +42,16 @@ def call(name, arguments, timeout=60):
     auth = base64.b64encode(f"{gw['username']}:{gw['password']}".encode()).decode()
     args = arguments
     if not any(k in arguments for k in ("request", "sendRequest")):
-        # list/read 类：包 request（缺则 INVALID_PARAMS: 缺少必填参数 request）
-        if name.startswith("query_") or name in ("send_msg",):
-            if name == "send_msg":
-                # send 路径调用方已构造 sendRequest 时不进这里
-                pass
-            else:
-                args = {"request": arguments}
+        # ⚠ 不同接口的参数包裹方式不一样（2026-07-27 实测踩坑）：
+        #   - query_conversation_msg_timeRange 要【扁平】传参，包 request 会
+        #     报「缺少必填参数 conversationId/domain/...」→ 被当空消息 → 抓不到聊天记录！
+        #   - 其它 query_（如 query_recent_conversation / query_conversation_msg）
+        #     要包 request（否则 INVALID_PARAMS: 缺少必填参数 request）。
+        if name == "query_conversation_msg_timeRange":
+            args = arguments                     # 扁平，别包 request
+        elif name.startswith("query_"):
+            args = {"request": arguments}
+        # send_msg 由调用方构造 sendRequest，已含 key，不进本分支
     req = urllib.request.Request(url, data=json.dumps({"name": name, "arguments": args}).encode(),
                                  method="POST",
                                  headers={"Content-Type": "application/json", "Authorization": "Basic " + auth})

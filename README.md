@@ -97,6 +97,7 @@ python3 tm.py send --to <买家aliId> --content "你好，关于……" --yes
 
 | 现象 | 处理 |
 |---|---|
+| **抓到会话列表、却抓不到聊天记录（每个会话 0 条）** | v1 初版 bug（`timeRange` 接口参数被错误包裹），**已修复**。`cd ~/.claude/skills/alibaba-chat-export && git pull` 更新即可。这不是 32 天限制——`timeRange` 实测可一次拉回 200+ 天历史。 |
 | `✗ 找不到 gateway-cli.json` | Accio Desktop 没开 → 打开并登录目标店 |
 | `✗ 无法从会话列表推断本店 aliId` | 当前登录店没有任何会话，或没登录 → 确认切到有客户的店 |
 | dump 里某会话 `✗` | 该会话的错误会记进 `index.json` 的 `errors[]`，不影响其它；重跑一次通常自愈 |

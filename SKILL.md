@@ -86,6 +86,7 @@ python3 tm.py send --to <买家aliId> --content "..." [--conv <conversationId>] 
 
 | 现象 | 原因 / 处理 |
 |---|---|
+| **抓到会话列表、但抓不到聊天记录（每个会话 0 条）** | v1 初版 bug：`call()` 误把 `query_conversation_msg_timeRange` 的参数包进了 `request`，接口静默返空（并非 32 天限制——timeRange 无 30/32 天墙，实测可拉 264 天历史）。**已修复，`git pull` 更新即可**；原理见 `tm.py` 里 `call()` 注释。 |
 | `找不到 gateway-cli.json` | Accio Desktop 没开 → 打开并登录目标店 |
 | `无法从会话列表推断本店 aliId` | 当前店没有任何会话，或未登录 → 确认 Desktop 已登录有客户的店 |
 | dump 某会话 `✗ ...` | 单会话拉取报错会记进 `index.json` 的 `errors[]`，不阻断整体；重跑一次通常自愈 |
