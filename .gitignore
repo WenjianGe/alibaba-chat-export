@@ -1,0 +1,18 @@
+# 导出的真实客户聊天记录 —— 绝不入库
+tm归档/
+tm_archive/
+*.dump.json
+
+# 运行日志
+*.log
+loop.log
+
+# 临时/缓存
+__pycache__/
+*.pyc
+.DS_Store
+
+# 任何 token / 凭证样本
+*token*
+*.secret
+gateway-cli.json
