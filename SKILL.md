@@ -1,6 +1,6 @@
 ---
 name: alibaba-chat-export
-description: 提取/导出阿里国际站 TM（阿里旺旺 / OneTalk）聊天记录到本地。走 Accio Desktop 本地网关（/mcp/proxy），全量历史无 30 天墙，增量合并去重落盘。四条只读命令：list（会话列表）/ read（读某会话全文）/ stale（筛 N 天没回的买家）/ dump（全店会话+消息批量归档）；另含 send（发消息·写操作·需人工确认）。当用户说"导出聊天记录""拉阿里聊天""备份旺旺对话""抓取买家消息""哪些买家没回我""dump 聊天""归档全店会话""阿里 TM 记录""OneTalk 导出""batch export chat"时触发。前提：Accio Desktop 开着并已登录目标店铺。
+description: 提取/导出阿里国际站 TM（阿里旺旺 / OneTalk）聊天记录到本地。走 Accio Desktop 本地网关（/mcp/proxy），全量历史无 30 天墙，增量合并去重落盘。只读命令：list（会话列表）/ read（读某会话全文，支持 --day 按天导出）/ stale（筛 N 天没回的买家）/ subaccounts（列同店子账号）/ dump（全店会话+消息批量归档，支持 --self 拉子账号）；另含 send（发消息·写操作·需人工确认）。当用户说"导出聊天记录""拉阿里聊天""备份旺旺对话""抓取买家消息""哪些买家没回我""dump 聊天""归档全店会话""阿里 TM 记录""OneTalk 导出""batch export chat""拉子账号记录""不切号拉子账号""某个销售/子账号的会话""按某天导出聊天"时触发。前提：Accio Desktop 开着并已登录目标店铺（拉子账号需当前登录的是管理员账号）。
 ---
 
 # 阿里国际站 TM 聊天记录提取
@@ -23,7 +23,7 @@ description: 提取/导出阿里国际站 TM（阿里旺旺 / OneTalk）聊天�
 
 ---
 
-## 四条只读命令（拉数据/诊断，直接跑）
+## 只读命令（拉数据/诊断，直接跑）
 
 先 `cd` 到本 skill 目录，再调 `tm.py`：
 
@@ -33,12 +33,19 @@ python3 tm.py list [--count 50] [--pages 5]
 
 # 2) 读某个会话的消息全文（走全量历史，无 30 天墙）
 python3 tm.py read <conversationId> [--count 20]
+#    只要某一天：--day（全量拉后本地按天过滤——接口不认窄时间窗，见下）
+python3 tm.py read <conversationId> --day 2026-05-30
 
 # 3) 筛「买家最后发话、我们 N 天没回」的客户 —— 跟进用
 python3 tm.py stale [--days 30]
 
-# 4) ★核心★ 全店会话+消息批量归档到本地（增量合并去重）
+# 4) 列同店子账号（拿 aliId 给 --self 用）
+python3 tm.py subaccounts
+
+# 5) ★核心★ 全店会话+消息批量归档到本地（增量合并去重）
 python3 tm.py dump [--out 归档目录] [--max-conv N]
+#    拉某个子账号（不用切号，见「子账号」节）：
+python3 tm.py dump --self <子账号aliId>
 ```
 
 **`dump` 是这个 skill 的主力**。它会：
@@ -63,6 +70,25 @@ nohup bash tm_loop.sh 3600 300 >/dev/null 2>&1 &
 tail -f loop.log
 ```
 在 Accio Desktop 里切店，下一轮自动跟随当前登录店归档（各店分子目录）。
+
+---
+
+## 子账号：管理员不用切号，直接拉子账号的聊天记录
+
+一个店常有多个子账号（1 个管理员 + 若干销售）。**用管理员（admin）身份登录，就能拉同店任意子账号的会话**，不用去 Accio Desktop 一个个切号（2026-07-29 实测）：
+
+```bash
+# 先看同店有哪些子账号（aliId / 姓名 / 是否 admin / 是否当前登录）
+python3 tm.py subaccounts
+
+# 拉某个子账号的全部会话 —— --self 填该子账号 aliId
+python3 tm.py dump --self <子账号aliId>
+#   归档落到 tm归档/<子账号aliId>/，与主账号、其它子账号互不覆盖
+```
+
+原理：`query_recent_conversation` / `query_conversation_msg_timeRange` 的 `selfAliId` 参数直接填子账号 aliId，管理员权限即可读（网关工具 `subaccount_query` 列出同店子账号）。前提是**当前登录的是管理员账号**（子账号登录只能看自己）。`read --day`、`read --count` 同样支持 `--self`。
+
+> **dump 的 sanity check**：开跑前先读一个已知有消息的会话，读到空就重试、连续读空就**中止**——网关偶发对整个进程持续返回「全空」坏状态（一次 385 会话全 0 条，同时另一进程读同一会话有 71 条）。中止是为了不让空归档静默覆盖已有好数据。遇到中止：重启 Accio Desktop 或换个进程重跑。
 
 ---
 
@@ -97,4 +123,5 @@ python3 tm.py send --to <买家aliId> --content "..." [--conv <conversationId>] 
 ## 数据边界（重要）
 
 - 导出的是**真实客户聊天记录**，属敏感数据。归档目录（`tm归档/`）已被 `.gitignore` 排除，**不要把它提交到任何仓库或外发**。
-- 本工具只读你自己账号能看到的会话，不做任何跨账号抓取。
+- 本工具读的是**你自己店铺**的会话：管理员可读同店子账号（在自己店铺权限内，见「子账号」节），但不跨到你无权访问的其它店铺/账号。
+- 子账号归档同样是真实客户对话，`tm归档/` 全目录已被 `.gitignore` 排除。

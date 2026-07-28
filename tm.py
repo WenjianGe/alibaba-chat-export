@@ -70,10 +70,13 @@ def call(name, arguments, timeout=60):
             return {"_text": text}
     return out
 
-def pull_conversations(count=50, pages=5):
+def pull_conversations(count=50, pages=5, self_id=None):
+    # self_id: 主账号可传同店子账号 aliId，拉该子账号名下的会话（2026-07-29 实测可用）
     convs, cursor = [], None
     for _ in range(pages):
         args = {"count": count}
+        if self_id:
+            args["selfAliId"] = self_id
         if cursor:
             args["limitTimeStamp"] = cursor
         d = call("query_recent_conversation", args)
@@ -112,14 +115,28 @@ def cmd_stale(a):
     convs = pull_conversations(a.count, a.pages)
     self_id = detect_self(convs)
     now = time.time() * 1000
-    rows = []
+    # 2026-07-27 实测：latestMessage 只剩 sendTime(epoch ms)，timestamp/senderAliId 没了。
+    # 先按 sendTime 筛出 ≥N 天没动静的会话，再逐个读会话尾部一条消息判断谁最后发话
+    # （读尾部走全量 timeRange，候选多时会慢，但这是唯一可靠来源）。
+    cands = []
     for c in convs:
         lm = c.get("latestMessage") or {}
-        ts = lm.get("timestamp") or 0
+        ts = lm.get("sendTime") or lm.get("timestamp") or 0
         if not ts:
             continue
         days = (now - ts) / 86400000
-        if days >= a.days and lm.get("senderAliId") != self_id:
+        if days >= a.days:
+            cands.append((days, c))
+    rows = []
+    for i, (days, c) in enumerate(cands, 1):
+        cid = c.get("conversationId")
+        print(f"[{i}/{len(cands)}] 核对最后发话方 {c.get('contactName')}…", file=sys.stderr)
+        sender = (c.get("latestMessage") or {}).get("senderAliId")  # 旧字段，还在就直接用
+        if sender is None:
+            msgs = read_range(cid, self_id)
+            sender = msgs[-1].get("senderAliId") if msgs else None
+            time.sleep(0.3)
+        if sender is not None and sender != self_id:
             rows.append((days, c))
     rows.sort(key=lambda r: r[0])
     for days, c in rows:
@@ -142,7 +159,12 @@ def _dedup_sort(msgs):
 def read_range(conv_id, self_id, start_ms=None, end_ms=None, max_pages=500, pause=0.3):
     """全量历史读正文 —— query_conversation_msg_timeRange（无30天墙，flat envelope）。
     startTime 默认 now-3650天、endTime 默认 now，一把梭；大会话用 nextPointTimeStamp 向更早翻。
-    返回按时间升序去重的消息列表。"""
+    返回按时间升序去重的消息列表。
+
+    ⚠ 接口不认窄时间窗（2026-07-27 实测）：startTime/endTime 传某一天的区间会返回空
+    messages（某会话 6-02 实有 23 条，窄窗查 0 条；3650 天全量窗口正常）。
+    所以别给本函数传"某一天"的 start/end 想按天取数——那样拿到的空不是真空。
+    按天取数用 read_day()：全量拉取后本地过滤。"""
     now = int(time.time() * 1000)
     start = start_ms if start_ms is not None else now - 3650 * MS_DAY
     end = end_ms if end_ms is not None else now + 60000
@@ -163,6 +185,14 @@ def read_range(conv_id, self_id, start_ms=None, end_ms=None, max_pages=500, paus
         time.sleep(pause)
     return _dedup_sort(msgs)
 
+def read_day(conv_id, self_id, day_str):
+    """按天取数：接口不认窄时间窗（见 read_range 注释），唯一正确姿势=全量拉取后本地过滤。
+    day_str 形如 '2026-06-02'（本机时区）。"""
+    t0 = time.mktime(time.strptime(day_str, "%Y-%m-%d")) * 1000
+    t1 = t0 + MS_DAY
+    return [m for m in read_range(conv_id, self_id)
+            if t0 <= (m.get("timestamp") or m.get("sendTime") or 0) < t1]
+
 def read_msgs(conv_id, self_id, count=20):
     """近期正文（读最新一批），走 timeRange 全量后取尾部 count 条。"""
     msgs = read_range(conv_id, self_id)
@@ -170,7 +200,11 @@ def read_msgs(conv_id, self_id, count=20):
 
 def cmd_read(a):
     self_id = a.self or detect_self(pull_conversations(20, 1))
-    for m in read_msgs(a.conversationId, self_id, a.count):
+    if a.day:
+        msgs = read_day(a.conversationId, self_id, a.day)
+    else:
+        msgs = read_msgs(a.conversationId, self_id, a.count)
+    for m in msgs:
         who = "我们" if m.get("senderAliId") == self_id else "对方"
         print(f"{m.get('sendTime') or m.get('timestamp')}\t{who}\t{str(m.get('content'))[:300]}")
 
@@ -213,18 +247,55 @@ def pull_all_msgs(conv_id, self_id):
     返回按时间升序去重的消息列表。"""
     return read_range(conv_id, self_id)
 
+def _dump_sanity_check(convs, self_id, out_dir, tries=3):
+    """网关偶发对整个进程持续返回 success=true 但 messages=[]（2026-07-27 实测：
+    一次 dump 385 个会话全部 msgs=0，同时另一进程读同一会话能拿到 71 条）。
+    开跑前先对一个已知有消息的会话读一次：读到空就重试，仍空则中止报错，
+    避免静默写出全空归档误导后续增量合并。"""
+    cand = None
+    idx = os.path.join(out_dir, "index.json")
+    if os.path.exists(idx):  # 优先用上次归档里确认有消息的会话
+        try:
+            for e in (json.load(open(idx)) or {}).get("conversations") or []:
+                if e.get("msgCount"):
+                    cand = e.get("conversationId"); break
+        except Exception:
+            pass
+    # 首跑没有旧归档可参照（latestMessage 现在也不带 content，没法从列表判断）：
+    # 直接探读最近 3 个会话，任一有正文即通过——最近的会话几乎不可能全是空历史。
+    cands = [cand] if cand else [c.get("conversationId") for c in convs[:3]]
+    for i in range(tries):
+        for cid in cands:
+            if read_range(cid, self_id):
+                print(f"✓ sanity check 通过（会话 {cid} 读到正文）", file=sys.stderr)
+                return
+        print(f"⚠ sanity check 全部读空（{i + 1}/{tries}），10s 后重试…", file=sys.stderr)
+        time.sleep(10)
+    sys.exit(f"✗ sanity check 失败：{cands} 连续 {tries} 轮全部读空 —— "
+             "网关对本进程处于『全空返回』坏状态，中止 dump。重启 Accio Desktop 或换个进程再跑。")
+
+def cmd_subaccounts(a):
+    """列同店子账号（管理员身份可见）。把这里的 aliId 填给 dump/read/send 的 --self 即可拉该子账号。"""
+    r = call("subaccount_query", {})
+    subs = (r.get("data") if isinstance(r, dict) else r) or []
+    for s in subs:
+        tag = ("admin" if s.get("admin") else "sub") + ("·当前登录" if s.get("self") else "")
+        print(f"{s.get('aliId')}\t{(str(s.get('firstName') or '') + ' ' + str(s.get('lastName') or '')).strip()}\t{tag}")
+    print(f"# {len(subs)} 个子账号；拉某个：python3 tm.py dump --self <aliId>", file=sys.stderr)
+
 def cmd_dump(a):
     t0 = time.time()
-    convs = pull_conversations(50, 100)
+    convs = pull_conversations(50, 100, self_id=a.self)
     if a.max_conv:
         convs = convs[:a.max_conv]
-    self_id = detect_self(convs)
+    self_id = a.self or detect_self(convs)
     try:  # 供 tm_loop.sh 打印「当前登录店」标签用；失败无碍
         open("/tmp/tm_self_id", "w").write(str(self_id))
     except Exception:
         pass
     out_dir = a.out or os.path.join(os.path.dirname(os.path.abspath(__file__)), "tm归档", str(self_id))
     os.makedirs(out_dir, exist_ok=True)
+    _dump_sanity_check(convs, self_id, out_dir)
     index_path = os.path.join(out_dir, "index.json")
     index = {"selfAliId": self_id, "updatedAt": None, "conversations": [], "errors": []}
     total_msgs, with_msgs = 0, 0
@@ -340,8 +411,9 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("list");  s.add_argument("--count", type=int, default=50); s.add_argument("--pages", type=int, default=5); s.set_defaults(f=cmd_list)
     s = sub.add_parser("stale"); s.add_argument("--days", type=float, default=30); s.add_argument("--count", type=int, default=50); s.add_argument("--pages", type=int, default=5); s.set_defaults(f=cmd_stale)
-    s = sub.add_parser("read");  s.add_argument("conversationId"); s.add_argument("--count", type=int, default=20); s.add_argument("--self", type=int); s.set_defaults(f=cmd_read)
-    s = sub.add_parser("dump");  s.add_argument("--out"); s.add_argument("--max-conv", type=int); s.set_defaults(f=cmd_dump)
+    s = sub.add_parser("read");  s.add_argument("conversationId"); s.add_argument("--count", type=int, default=20); s.add_argument("--day", help="按天取数 YYYY-MM-DD（全量拉取后本地过滤，接口不认窄时间窗）"); s.add_argument("--self", type=int); s.set_defaults(f=cmd_read)
+    s = sub.add_parser("dump");  s.add_argument("--out"); s.add_argument("--max-conv", type=int); s.add_argument("--self", type=int, help="同店子账号 aliId（主账号可拉子账号会话，见 subaccounts）"); s.set_defaults(f=cmd_dump)
+    s = sub.add_parser("subaccounts"); s.set_defaults(f=cmd_subaccounts)
     s = sub.add_parser("probe"); s.set_defaults(f=cmd_probe)
     s = sub.add_parser("send");  s.add_argument("--to", type=int, required=True); s.add_argument("--content", required=True); s.add_argument("--conv"); s.add_argument("--self", type=int); s.add_argument("--yes", action="store_true"); s.set_defaults(f=cmd_send)
     a = p.parse_args(); a.f(a)

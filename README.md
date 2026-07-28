@@ -12,9 +12,10 @@
 | 命令 | 作用 | 读/写 |
 |---|---|---|
 | `tm.py list` | 拉会话列表（谁、哪国、未读、最后一条谁发的） | 👁 只读 |
-| `tm.py read <会话id>` | 读某会话消息全文（全量历史） | 👁 只读 |
+| `tm.py read <会话id>` | 读某会话消息全文（全量历史）；`--day 2026-05-30` 只取某天 | 👁 只读 |
 | `tm.py stale --days 30` | 筛「买家发了话、我们 N 天没回」的客户 | 👁 只读 |
-| **`tm.py dump`** | **全店会话+消息批量归档到本地**（核心） | 👁 只读 |
+| `tm.py subaccounts` | 列同店子账号（aliId / 姓名 / 是否 admin） | 👁 只读 |
+| **`tm.py dump`** | **全店会话+消息批量归档到本地**（核心）；`--self <子账号aliId>` 拉子账号 | 👁 只读 |
 | `tm.py send` | 给买家发消息 | ✏️ 写·需 `--yes` + 人工确认 |
 
 ---
@@ -66,6 +67,15 @@ python3 tm.py stale --days 30
 
 # 读某个会话的完整对话
 python3 tm.py read <conversationId>
+```
+
+### 子账号：管理员不用切号就能拉
+
+一个店有多个子账号（管理员 + 若干销售）。**管理员身份登录时**，直接拉任意同店子账号的会话，不用去 Accio Desktop 切号：
+
+```bash
+python3 tm.py subaccounts              # 列出同店子账号，拿到 aliId
+python3 tm.py dump --self <子账号aliId>  # 归档该子账号，落到 tm归档/<子账号aliId>/
 ```
 
 导出结果默认落在 `tm归档/<本店aliId>/`：
